@@ -1,0 +1,505 @@
+
+name: Build CCD Classic APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ccd-classic-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build CCD Classic Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      JAVA_VERSION: '17'
+      GRADLE_VERSION: '8.9'
+      ANDROID_API: '35'
+      BUILD_TOOLS: '35.0.0'
+      DIAG: ${{ runner.temp }}/ccdclassic-diagnostics
+
+    steps:
+
+      # ==========================================
+      # 1. 获取 GitHub 仓库
+      # ==========================================
+
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      # ==========================================
+      # 2. 创建诊断目录
+      # ==========================================
+
+      - name: Initialize build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$DIAG"
+
+          echo "================================"
+          echo "CCD Classic Android Build"
+          echo "================================"
+
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Commit: $GITHUB_SHA"
+          echo "Branch: $GITHUB_REF_NAME"
+
+      # ==========================================
+      # 3. 自动查找和解压 Android 工程
+      # ==========================================
+
+      - name: Extract Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ROOT="$GITHUB_WORKSPACE"
+          EXTRACT="$RUNNER_TEMP/ccdclassic-source"
+
+          mkdir -p "$EXTRACT"
+
+          echo "检查仓库工程..."
+
+          if [[ -f "$ROOT/settings.gradle.kts" ]] &&
+             [[ -f "$ROOT/app/build.gradle.kts" ]]; then
+
+            PROJECT="$ROOT"
+
+            echo "发现已经解压的 Android 工程。"
+
+          else
+
+            mapfile -t ZIP_FILES < <(
+              find "$ROOT" \
+                -maxdepth 1 \
+                -type f \
+                -iname "*.zip" \
+                | sort
+            )
+
+            if [[ "${#ZIP_FILES[@]}" -ne 1 ]]; then
+              echo "错误：必须在仓库根目录放置一个工程 ZIP。"
+              echo "当前找到 ${#ZIP_FILES[@]} 个 ZIP。"
+              printf '%s\n' "${ZIP_FILES[@]}"
+              exit 1
+            fi
+
+            ZIP_FILE="${ZIP_FILES[0]}"
+
+            echo "使用工程 ZIP：$ZIP_FILE"
+
+            echo "检查压缩包完整性..."
+            unzip -t "$ZIP_FILE"
+
+            echo "解压 Android 工程..."
+            unzip -q "$ZIP_FILE" -d "$EXTRACT"
+
+            SETTINGS_FILE="$(
+              find "$EXTRACT" \
+                -type f \
+                -name "settings.gradle.kts" \
+                -not -path "*/.gradle/*" \
+                -print -quit
+            )"
+
+            if [[ -z "$SETTINGS_FILE" ]]; then
+              echo "错误：没有找到 settings.gradle.kts"
+              exit 1
+            fi
+
+            PROJECT="$(dirname "$SETTINGS_FILE")"
+
+          fi
+
+          echo "最终工程目录：$PROJECT"
+
+          # 检查必须文件
+
+          REQUIRED_FILES=(
+            "settings.gradle.kts"
+            "build.gradle.kts"
+            "gradle.properties"
+            "app/build.gradle.kts"
+            "app/src/main/AndroidManifest.xml"
+            "app/src/main/java/com/ccdclassic/app/MainActivity.kt"
+            "gradle/wrapper/gradle-wrapper.properties"
+          )
+
+          for FILE in "${REQUIRED_FILES[@]}"; do
+
+            if [[ ! -f "$PROJECT/$FILE" ]]; then
+              echo "错误：缺少文件 $FILE"
+              exit 1
+            fi
+
+            echo "检查通过：$FILE"
+
+          done
+
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+
+          find "$PROJECT" \
+            -maxdepth 8 \
+            -type f \
+            | sort > "$DIAG/project-files.txt"
+
+          echo "工程结构检查完成。"
+
+      # ==========================================
+      # 4. 配置 JDK 17
+      # ==========================================
+
+      - name: Set up Java JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      # ==========================================
+      # 5. 安装 Gradle 8.9
+      # ==========================================
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # ==========================================
+      # 6. 配置 Android SDK
+      # ==========================================
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      # ==========================================
+      # 7. 安装 Android 35 编译组件
+      # ==========================================
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+          yes | sdkmanager --licenses >/dev/null || true
+
+          echo "Android SDK 安装完成。"
+
+      # ==========================================
+      # 8. 验证构建环境和工程配置
+      # ==========================================
+
+      - name: Verify build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          {
+            echo "===== JAVA VERSION ====="
+            java -version
+
+            echo "===== GRADLE VERSION ====="
+            gradle --version
+
+            echo "===== ANDROID SDK ====="
+            sdkmanager --list_installed
+
+            echo "===== ANDROID SDK PATH ====="
+            echo "$ANDROID_HOME"
+
+            echo "===== ROOT BUILD CONFIG ====="
+            cat "$PROJECT_DIR/build.gradle.kts"
+
+            echo "===== APP BUILD CONFIG ====="
+            cat "$PROJECT_DIR/app/build.gradle.kts"
+
+            echo "===== SETTINGS ====="
+            cat "$PROJECT_DIR/settings.gradle.kts"
+
+            echo "===== GRADLE PROPERTIES ====="
+            cat "$PROJECT_DIR/gradle.properties"
+
+            echo "===== MANIFEST ====="
+            cat "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
+
+          } 2>&1 | tee "$DIAG/environment.log"
+
+      # ==========================================
+      # 9. 检查 Kotlin 编译任务
+      # ==========================================
+
+      - name: Check Gradle tasks
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          gradle \
+            --no-daemon \
+            --stacktrace \
+            --console=plain \
+            tasks --all \
+            2>&1 | tee "$DIAG/gradle-tasks.log"
+
+      # ==========================================
+      # 10. 执行 Kotlin 编译和 APK 构建
+      # ==========================================
+
+      - name: Compile Kotlin and build APK
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          cd "$PROJECT_DIR"
+
+          echo "================================"
+          echo "开始编译 CCD Classic"
+          echo "================================"
+
+          set +e
+
+          gradle \
+            --no-daemon \
+            --stacktrace \
+            --warning-mode all \
+            --console=plain \
+            clean \
+            :app:compileDebugKotlin \
+            :app:assembleDebug \
+            2>&1 | tee "$DIAG/build.log"
+
+          BUILD_STATUS=${PIPESTATUS[0]}
+
+          set -e
+
+          echo "$BUILD_STATUS" > "$DIAG/build-exit-code.txt"
+
+          if [[ "$BUILD_STATUS" -ne 0 ]]; then
+
+            echo "================================"
+            echo "Gradle 编译失败"
+            echo "退出代码：$BUILD_STATUS"
+            echo "================================"
+
+            exit "$BUILD_STATUS"
+
+          fi
+
+          echo "Gradle 编译成功。"
+
+      # ==========================================
+      # 11. 检查 APK 是否生成
+      # ==========================================
+
+      - name: Verify APK output
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_DIR="$PROJECT_DIR/app/build/outputs/apk/debug"
+
+          if [[ ! -d "$APK_DIR" ]]; then
+            echo "错误：APK 输出目录不存在。"
+            exit 1
+          fi
+
+          mapfile -t APK_FILES < <(
+            find "$APK_DIR" \
+              -maxdepth 1 \
+              -type f \
+              -name "*.apk"
+          )
+
+          if [[ "${#APK_FILES[@]}" -eq 0 ]]; then
+            echo "错误：没有找到 APK 文件。"
+            exit 1
+          fi
+
+          mkdir -p "$DIAG/apk"
+
+          for APK in "${APK_FILES[@]}"; do
+
+            if [[ ! -s "$APK" ]]; then
+              echo "错误：APK 文件为空。"
+              exit 1
+            fi
+
+            echo "验证 APK：$APK"
+
+            unzip -t "$APK"
+
+            cp "$APK" "$DIAG/apk/"
+
+            echo "APK 检查通过。"
+
+          done
+
+      # ==========================================
+      # 12. 检查 APK 签名
+      # ==========================================
+
+      - name: Verify APK signature
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+
+          if [[ ! -x "$SIGNER" ]]; then
+            echo "错误：找不到 apksigner。"
+            exit 1
+          fi
+
+          for APK in "$DIAG"/apk/*.apk; do
+
+            "$SIGNER" verify --verbose "$APK"
+
+            echo "签名验证成功：$(basename "$APK")"
+
+          done
+
+      # ==========================================
+      # 13. 输出 APK 信息
+      # ==========================================
+
+      - name: Generate APK information
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          {
+            echo "CCD Classic APK Build"
+            echo "====================="
+            echo ""
+
+            for APK in "$DIAG"/apk/*.apk; do
+
+              echo "File: $(basename "$APK")"
+              echo "Size: $(stat -c%s "$APK") bytes"
+              echo "SHA256: $(sha256sum "$APK" | awk '{print $1}')"
+              echo ""
+
+            done
+
+          } | tee "$DIAG/APK-INFO.txt"
+
+      # ==========================================
+      # 14. 上传 APK 下载文件
+      # ==========================================
+
+      - name: Upload CCD Classic APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CCD-Classic-Android-APK
+          path: ${{ runner.temp }}/ccdclassic-diagnostics/apk/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      # ==========================================
+      # 15. 收集编译错误和诊断报告
+      # ==========================================
+
+      - name: Collect build diagnostics
+        if: always()
+        shell: bash
+        run: |
+          set +e
+
+          DIAG="$RUNNER_TEMP/ccdclassic-diagnostics"
+
+          {
+            echo "# CCD Classic Build Diagnostics"
+            echo ""
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo "Commit: $GITHUB_SHA"
+            echo "Branch: $GITHUB_REF_NAME"
+            echo ""
+
+            if [[ -f "$DIAG/build-exit-code.txt" ]]; then
+              echo "Build exit code:"
+              cat "$DIAG/build-exit-code.txt"
+            else
+              echo "Build did not reach the compilation step."
+            fi
+
+            echo ""
+            echo "## Important error messages"
+
+            if [[ -f "$DIAG/build.log" ]]; then
+
+              grep -n -E \
+                '(^e: |error:|FAILURE:|What went wrong:|Caused by:|Execution failed for task|Unresolved reference|Compilation error|Could not resolve|Could not find)' \
+                "$DIAG/build.log" \
+                | tail -n 200 || true
+
+            else
+
+              echo "No build.log was generated."
+
+            fi
+
+          } > "$DIAG/ERROR-SUMMARY.txt"
+
+          cat "$DIAG/ERROR-SUMMARY.txt" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ -n "${PROJECT_DIR:-}" ]] &&
+             [[ -d "$PROJECT_DIR/app/build/reports" ]]; then
+
+            mkdir -p "$DIAG/gradle-reports"
+
+            cp -R "$PROJECT_DIR/app/build/reports/." \
+              "$DIAG/gradle-reports/"
+
+          fi
+
+          if [[ -n "${PROJECT_DIR:-}" ]] &&
+             [[ -d "$PROJECT_DIR/app/build/outputs/logs" ]]; then
+
+            mkdir -p "$DIAG/gradle-logs"
+
+            cp -R "$PROJECT_DIR/app/build/outputs/logs/." \
+              "$DIAG/gradle-logs/"
+
+          fi
+
+      # ==========================================
+      # 16. 无论成功失败，上传诊断资料
+      # ==========================================
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CCD-Classic-Build-Diagnostics
+          path: ${{ runner.temp }}/ccdclassic-diagnostics/
+          if-no-files-found: warn
+          retention-days: 14
